@@ -213,6 +213,46 @@ def metric(provider, raw):
     return dict(answer=answer[-MAX_RESULT:], input=inp, output=out, cache_read=cache_read,
                 cache_write=cache_write, cost_usd=cost, denied=denied)
 
+CLAUDE_STOPS = {
+    "error_max_turns": "Claude reached this agent's turn limit before finishing. Raise Claude max turns or narrow the task.",
+    "error_max_budget_usd": "Claude reached this agent's cost cap before finishing. Raise the Claude cap or narrow the task.",
+}
+
+def failure_reason(provider, raw, err, code):
+    """Explain a failed run with the provider's own words, shortened and without API keys."""
+    objects = []
+    for text in ([raw] if provider != "codex" else raw.splitlines()) + [err]:
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            objects.append(obj)
+    known, details, cost = "", [], None
+    for obj in objects:
+        known = known or CLAUDE_STOPS.get(str(obj.get("subtype")), "")
+        error = obj.get("error")
+        errors = obj.get("errors")
+        found = [error.get("message") if isinstance(error, dict) else error]
+        found += errors if isinstance(errors, list) else []
+        if obj.get("is_error"):
+            found.append(obj.get("result"))
+        if obj.get("type") == "error":
+            found.append(obj.get("message"))
+        details += [d.strip() for d in found if isinstance(d, str) and d.strip() and d.strip() not in details]
+        v = obj.get("total_cost_usd")
+        if type(v) in (int, float) and math.isfinite(v) and v >= 0:
+            cost = v
+    if not known and not details and err.strip():
+        details = [err.strip()[-800:]]
+    lines = [known] if known else []
+    if details:
+        lines.append(f"{provider} said: " + "\n".join(details)[:1500])
+    if not lines:
+        lines.append(f"{provider} gave no explanation; check its authentication and quotas in a terminal")
+    lines.append(f"Exit code {code}." + (f" Reported cost: ${cost:.4f}." if cost is not None else ""))
+    return re.sub(r"\b(?:sk-|AIza)[A-Za-z0-9_-]{8,}", "[key hidden]", "\n".join(lines))
+
 def git_evidence(root):
     """Describe uncommitted changes for read-only stages, which cannot run git themselves."""
     def git(*args):
@@ -303,7 +343,7 @@ def run_provider(agent, task, previous, root, stop, process_cb, evidence="", bui
     process_cb(proc)
     try:
         try:
-            raw, _ = proc.communicate(build_prompt(agent,task,previous,evidence,build), timeout=agent["timeout"])
+            raw, err = proc.communicate(build_prompt(agent,task,previous,evidence,build), timeout=agent["timeout"])
         except subprocess.TimeoutExpired:
             terminate(proc)
             proc.communicate()
@@ -311,8 +351,11 @@ def run_provider(agent, task, previous, root, stop, process_cb, evidence="", bui
         if stop.is_set():
             raise RuntimeError("Cancelled")
         if proc.returncode:
-            raise RuntimeError(f"Provider returned exit code {proc.returncode}; check local CLI authentication and quotas")
-        return metric(agent["provider"],raw)
+            raise RuntimeError(failure_reason(agent["provider"], raw, err, proc.returncode))
+        try:
+            return metric(agent["provider"],raw)
+        except ValueError:
+            raise RuntimeError(failure_reason(agent["provider"], raw, err, proc.returncode)) from None
     finally:
         process_cb(None)
 
@@ -454,8 +497,10 @@ class Hub:
                     failed=True
                     status="cancelled" if self.stop.is_set() else "failed"
                     # Exception strings from arbitrary OS/process failures could contain paths;
-                    # store only our known user-facing error types, never stdout/stderr.
+                    # store only our own errors (failure_reason shortens provider text).
                     msg=str(exc) if type(exc) is RuntimeError else "Provider output or process failed"
+                    if agent["access"]=="edit" and agent["provider"]!="demo":
+                        msg+="\nFiles may already have been changed: check git diff before retrying."
                     result=dict(answer=msg,input=None,output=None,cache_read=None,cache_write=None,cost_usd=None)
                 with self.lock:
                     self.db.execute("""UPDATE runs SET status=?,ended=?,answer=?,input=?,output=?,

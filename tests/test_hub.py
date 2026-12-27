@@ -105,6 +105,18 @@ class UnitTests(unittest.TestCase):
                 with self.assertRaises(ValueError): h.resolve_build("./gradlew build",tmp)
                 tool.chmod(0o755)
             self.assertEqual(h.resolve_build("./gradlew build",tmp),[str(tool.resolve()),"build"])
+    def test_failure_reasons(self):
+        r=h.failure_reason
+        text=r("claude",json.dumps(dict(type="result",subtype="error_max_turns",is_error=True,errors=["Reached maximum number of turns (6)"],total_cost_usd=.2)),"",1)
+        self.assertIn("turn limit",text);self.assertIn("(6)",text);self.assertIn("$0.2000",text)
+        self.assertIn("cost cap",r("claude",'{"subtype":"error_max_budget_usd","is_error":true}',"",1))
+        self.assertIn("Please run /login",r("claude",'{"subtype":"success","is_error":true,"result":"Not logged in. Please run /login"}',"",1))
+        self.assertIn("unknown option",r("claude","","error: unknown option '--x'",1))
+        self.assertIn("quota hit",r("codex",'{"type":"turn.started"}\n{"type":"turn.failed","error":{"message":"quota hit"}}',"progress noise",1))
+        self.assertIn("bad auth",r("gemini","",'{"error":{"message":"bad auth"}}',41))
+        self.assertIn("no explanation",r("claude","","",1))
+        self.assertNotIn("abcdefgh",r("claude","","key sk-ant-abcdefghijk refused",1))
+        self.assertLess(len(r("claude",json.dumps(dict(is_error=True,result="x"*9000)),"",1)),1700)
     def test_run_build(self):
         run=lambda code,timeout=30:h.run_build([sys.executable,"-c",code],Path.cwd(),timeout,threading.Event(),lambda p:None)
         self.assertTrue(run("print('fine')")[0])
