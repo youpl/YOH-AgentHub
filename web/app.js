@@ -63,6 +63,7 @@ async function refresh(){
   try{
     snapshot=await api("/api/state");
     $("project").textContent="PROJECT / "+snapshot.project;
+    $("build").textContent="Build: "+(snapshot.build||"none (--build-command)");
     $("status").textContent=snapshot.active?"● RUNNING":"● IDLE";
     $("providers").textContent=Object.entries(snapshot.available).map(([p,ok])=>p+": "+(ok?"ready":"not installed")).join("  |  ");
     $("five").textContent=summarize(snapshot.totals["5h"]);

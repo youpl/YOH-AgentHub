@@ -13,6 +13,12 @@ Install [Python 3.11+](https://www.python.org/downloads/), then download or clon
 python agenthub.py --project .
 ```
 
+To let the team compile your project, add its exact build command:
+
+```sh
+python agenthub.py --project /path/to/plugin --build-command "./gradlew build"
+```
+
 On macOS/Linux, use `python3` if needed. The browser opens on a loopback-only dashboard. For a different project, pass its directory in quotes. The default private SQLite database lives under `~/.agenthub/<project-id>/`, not in the repository.
 
 1. Add **Plan**, **Implement**, **Review**, and **Verify** demo agents to your workflow.
@@ -30,13 +36,17 @@ On macOS/Linux, use `python3` if needed. The browser opens on a loopback-only da
 | Gemini CLI | [Official CLI docs](https://geminicli.com/docs/) | Headless JSON; plan mode or explicitly selected auto-edit mode, if supported by your installed version |
 | Demo | Included | Fully local/synthetic; no API use |
 
-Install official clients and authenticate according to your provider's instructions. AgentHub uses installed CLI authentication; it does not collect credentials, rotate accounts, circumvent limits or silently switch providers. Availability means the executable was detected, not that sign-in or billing is verified. Windows npm installations use Node and the installed package's known entrypoint, not string-built shell commands. If an updated CLI changes its layout or flags, the run fails closed.
+Install official clients and authenticate according to your provider's instructions. AgentHub uses installed CLI authentication; it does not collect credentials, rotate accounts, circumvent limits or silently switch providers. Availability means the executable was detected, not that sign-in or billing is verified. Windows npm installations start the installed package's own program or Node entrypoint, not string-built shell commands. If Claude Code shows as not installed after an npm install, its install script may have been skipped (npm 12+ does this by default): see Claude Code's official installation troubleshooting. If an updated CLI changes its layout or flags, the run fails closed.
 
 ### Agent creation and workflows
 
 - Define a named agent with provider, model (optional), role, instructions, access mode, timeout and Claude-specific budget/turn limit.
 - Add up to eight distinct agents and reorder them into a pipeline. The latest handoff is clipped to 6,000 characters for economy; the full task remains visible to each stage.
 - Runs execute serially in the selected workspace. A failed stage skips remaining stages. No automatic retries or pushes.
+- Real reviewer and tester agents receive the uncommitted Git changes (up to 20,000 characters, plus the names of new files). This includes edits you made yourself before the workflow.
+- With `--build-command`, Claude edit agents may run that exact command and nothing broader, and AgentHub runs it itself before each real tester agent, then hands over the exit code and the end of the output. The default 180 s agent timeout is short for a first Gradle build; raise it for your developer agent. `--build-timeout` (600 s) applies only to builds run by AgentHub.
+- Status **attention** means the step finished but Claude was refused an action or the build failed. Later stages still run and are told about it; read the log before trusting the result.
+- Only one AgentHub can run per state directory, so two windows cannot edit the same project at once.
 - Click **Stop** to interrupt a running process and skip queued stages.
 - Claude profiles can be exported as native Markdown; inspect the file, then save it into your project's `.claude/agents/` directory and invoke it with Claude Code. AgentHub's supervisor also directly executes the role via the provider CLI, independently of native subagent registration.
 

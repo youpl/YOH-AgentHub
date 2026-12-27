@@ -14,6 +14,8 @@ The supervisor is the single coordinator. It does not recursively spawn unbounde
 ## Extension points
 
 - `parse_agent`, `command`, `metric`: configuration and provider adaptation.
+- `git_evidence`, `run_build`, `Hub._evidence`: facts collected for read-only reviewer/tester stages.
+- `StateLock`: one supervisor per state directory, held by the OS.
 - `Hub.submit`, `Hub._work`: ordered jobs, limits, lifecycle, persistence.
 - `ClaudeTelemetry`: optional project-scoped rolling usage.
 - `web/`: frontend based on the original YOH supervisor's dark palette, live console and usage windows.

@@ -1,4 +1,8 @@
 import json
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -66,13 +70,70 @@ class UnitTests(unittest.TestCase):
         with patch.object(h,"cli_path",return_value=None),self.assertRaises(RuntimeError):
             h.command(h.parse_agent(dict(name="A",provider="codex",role="planner")))
 
+    def test_claude_denials_reported(self):
+        d=h.metric("claude",json.dumps(dict(result="ok",is_error=False,permission_denials=[
+            dict(tool_name="Bash",tool_input=dict(command="./gradlew build")),dict(tool_name="WebFetch")])))
+        self.assertEqual(d["denied"],["Bash: ./gradlew build","WebFetch"])
+    def test_build_rule_only_for_claude_edit(self):
+        def cmd(provider,**kw):
+            with patch.object(h,"cli_path",return_value=[provider]):
+                return h.command(h.parse_agent(dict(name="A",provider=provider,**kw)),"./gradlew build")
+        dev=cmd("claude",role="developer",access="edit")
+        self.assertIn("Bash(./gradlew build)",dev[dev.index("--allowedTools")+1].split(","))
+        self.assertNotIn("--allowedTools",cmd("claude",role="reviewer"))
+        self.assertNotIn("--allowedTools",cmd("codex",role="developer",access="edit"))
+    def test_npm_layouts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def put(entry,data=b"x"):
+                p=Path(tmp)/"node_modules"/entry;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(data);return str(p)
+            exe=put("@anthropic-ai/claude-code/bin/claude.exe",b"echo not installed")
+            self.assertIsNone(h.npm_command("claude",tmp,"node"))
+            put("@anthropic-ai/claude-code/bin/claude.exe",b"MZ\x90")
+            self.assertEqual(h.npm_command("claude",tmp,None),[exe])
+            old=put("@google/gemini-cli/dist/index.js")
+            self.assertEqual(h.npm_command("gemini",tmp,"node"),["node",old])
+            new=put("@google/gemini-cli/bundle/gemini.js")
+            self.assertEqual(h.npm_command("gemini",tmp,"node"),["node",new])
+            self.assertIsNone(h.npm_command("codex",tmp,"node"))
+    def test_build_command_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in ("a && b","a; b","a *","a(b)","a,b",'"a" b',"a  b","a\nb","$(a)","missing-tool-xyz build"):
+                with self.subTest(bad=bad),self.assertRaises(ValueError): h.resolve_build(bad,tmp)
+            tool=Path(tmp)/("gradlew.bat" if os.name=="nt" else "gradlew");tool.write_text("")
+            if os.name=="nt": (Path(tmp)/"gradlew").write_text("unix script")
+            else:
+                with self.assertRaises(ValueError): h.resolve_build("./gradlew build",tmp)
+                tool.chmod(0o755)
+            self.assertEqual(h.resolve_build("./gradlew build",tmp),[str(tool.resolve()),"build"])
+    def test_run_build(self):
+        run=lambda code,timeout=30:h.run_build([sys.executable,"-c",code],Path.cwd(),timeout,threading.Event(),lambda p:None)
+        self.assertTrue(run("print('fine')")[0])
+        ok,report=run("print('x'*20000);print('BUILD FAILED');raise SystemExit(3)")
+        self.assertFalse(ok);self.assertIn("exit code 3",report);self.assertIn("BUILD FAILED",report)
+        self.assertLess(len(report),h.MAX_BUILD_OUTPUT+200)
+        ok,report=run("import time;time.sleep(30)",1)
+        self.assertFalse(ok);self.assertIn("stopped after 1 s",report)
+    @unittest.skipUnless(shutil.which("git"),"git required")
+    def test_git_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIn("unavailable",h.git_evidence(tmp))
+            git=lambda *a:subprocess.run(["git","-c","user.name=t","-c","user.email=t@example.org","-c","commit.gpgsign=false",*a],cwd=tmp,check=True,capture_output=True)
+            git("init");f=Path(tmp)/"a.txt";f.write_text("old\n");git("add",".");git("commit","-m","x")
+            self.assertIn("none",h.git_evidence(tmp))
+            f.write_text("new\n");(Path(tmp)/"b.txt").write_text("b")
+            text=h.git_evidence(tmp)
+            self.assertIn("+new",text);self.assertIn("b.txt",text)
+            f.write_text("z\n"*h.MAX_DIFF)
+            text=h.git_evidence(tmp)
+            self.assertIn("truncated",text);self.assertLess(len(text),h.MAX_DIFF+1000)
+
 class HubTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.root=Path(self.tmp.name)
         self.hub=h.Hub(self.root,self.root/"state")
     def tearDown(self):
-        self.hub.cancel();self.hub.pool.shutdown(wait=True);self.hub.db.close();self.tmp.cleanup()
+        self.hub.close();self.tmp.cleanup()
     def wait(self):
         end=time.monotonic()+3
         while self.hub.active and time.monotonic()<end: time.sleep(.01)
@@ -97,6 +158,40 @@ class HubTests(unittest.TestCase):
             self.hub.submit(dict(task="test",agents=ids));self.wait()
             self.assertEqual(r.call_count,1)
         self.assertEqual(sorted(r["status"] for r in self.hub.snapshot()["runs"]),["failed","skipped","skipped","skipped"])
+    def fake(self,**kw):
+        return dict(dict(answer="done",input=1,output=1,cache_read=None,cache_write=None,cost_usd=.1),**kw)
+    def test_denied_action_needs_attention(self):
+        ids=[self.hub.save_agent(dict(name=n,role="planner",provider="claude")) for n in ("a","b")]
+        with patch.object(h,"run_provider",side_effect=[self.fake(denied=["Bash: ./gradlew build"]),self.fake()]) as r:
+            self.hub.submit(dict(task="t",agents=ids));self.wait()
+            self.assertIn("./gradlew build",r.call_args_list[1].args[2])
+        s=self.hub.snapshot()
+        self.assertEqual({x["agent"]:x["status"] for x in s["runs"]},{"a":"attention","b":"complete"})
+        self.assertEqual(s["totals"]["5h"][0]["runs"],2)
+    def test_tester_gets_build_result(self):
+        ident=self.hub.save_agent(dict(name="t",role="tester",provider="claude"))
+        self.hub.build_argv=[sys.executable,"-c","print('BUILD FAILED');raise SystemExit(1)"]
+        with patch.object(h,"run_provider",return_value=self.fake()) as r:
+            self.hub.submit(dict(task="t",agents=[ident]));self.wait()
+            self.assertIn("BUILD FAILED",r.call_args.args[6])
+        run=self.hub.snapshot()["runs"][0]
+        self.assertEqual(run["status"],"attention");self.assertIn("exit code 1",run["answer"])
+    def test_stop_during_build(self):
+        ident=self.hub.save_agent(dict(name="t",role="tester",provider="claude"))
+        self.hub.build_argv=[sys.executable,"-c","import time;time.sleep(30)"]
+        with patch.object(h,"run_provider") as r:
+            self.hub.submit(dict(task="t",agents=[ident]))
+            end=time.monotonic()+10
+            while self.hub.process is None and time.monotonic()<end: time.sleep(.01)
+            self.hub.cancel();self.wait();r.assert_not_called()
+        self.assertEqual(self.hub.snapshot()["runs"][0]["status"],"cancelled")
+    def test_second_instance_refused(self):
+        self.hub.db.execute("INSERT INTO runs(id,status,started) VALUES('x','running',1)");self.hub.db.commit()
+        with self.assertRaises(RuntimeError): h.Hub(self.root,self.root/"state")
+        self.assertEqual(self.hub.snapshot()["runs"][0]["status"],"running")
+        self.hub.close()
+        self.hub=h.Hub(self.root,self.root/"state")
+        self.assertEqual(self.hub.snapshot()["runs"][0]["status"],"interrupted")
     def test_duplicate_agents(self):
         ident=self.hub.agents()[0]["id"]
         with self.assertRaises(ValueError): self.hub.submit(dict(task="test",agents=[ident,ident]))
